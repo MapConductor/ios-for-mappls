@@ -5,6 +5,14 @@ import PackageDescription
 let frameworkLibraryType: Product.Library.LibraryType? =
     ProcessInfo.processInfo.environment["MAPCONDUCTOR_BUILD_XCFRAMEWORK"] == "1" ? .dynamic : nil
 
+/// SwiftPM と Xcode は GitHub から取ったパッケージを `checkouts/` に兄弟として並べる
+/// （`.build/checkouts/` / `SourcePackages/checkouts/`）。そこで見つかる兄弟はローカル clone
+/// ではなく**別のリモート依存**なので、path 依存へ切り替えると解決の途中で依存の形が変わり
+/// `exhausted attempts to resolve the dependencies graph` で落ちる。
+private func isRemoteCheckout(_ manifestDir: URL) -> Bool {
+    manifestDir.deletingLastPathComponent().lastPathComponent == "checkouts"
+}
+
 /// 兄弟パッケージの Package.swift があるかどうか。
 ///
 /// 相対パスを `FileManager` へそのまま渡すと、サンプルアプリの依存として評価された
@@ -12,6 +20,8 @@ let frameworkLibraryType: Product.Library.LibraryType? =
 /// コメント参照）。`#filePath` 基準で解決する。
 private func siblingPackageExists(_ relativePath: String) -> Bool {
     let manifestDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    // GitHub から取られたときは兄弟を見ない（上の isRemoteCheckout を参照）。
+    if isRemoteCheckout(manifestDir) { return false }
     let manifest = manifestDir
         .appendingPathComponent(relativePath)
         .appendingPathComponent("Package.swift")
