@@ -86,7 +86,7 @@ private struct MapplsMapViewRepresentable: UIViewRepresentable {
         Coordinator(state: state, handlers: handlers)
     }
 
-    func makeUIView(context: Context) -> MGLMapView {
+    func makeUIView(context: Context) -> MapHostView<MGLMapView> {
         // 認証コンフィグ（*.i.conf / *.i.olf）の読み込み。地図生成前に必ず入れる。
         MapplsInitSDK.ensureInitialized()
         if let sdkInitialize = handlers.sdkInitialize {
@@ -149,7 +149,8 @@ private struct MapplsMapViewRepresentable: UIViewRepresentable {
         longPressGesture.minimumPressDuration = 0.2
         mapView.addGestureRecognizer(longPressGesture)
 
-        context.coordinator.attachInfoBubbleContainer(to: mapView)
+        // The bubbles go over the map as a sibling, not inside it: see MapHostView.
+        let host = MapHostView<MGLMapView>(map: mapView, coordinator: context.coordinator)
         context.coordinator.mapView = mapView
         context.coordinator.bind(state: state, mapView: mapView)
         // android-sdk の MapView がコントローラ生成直後に setCameraRestriction するのと同じ位置。
@@ -159,10 +160,11 @@ private struct MapplsMapViewRepresentable: UIViewRepresentable {
         MCLog.map("MapplsMapView.makeUIView updateContent markers=\(content.markers.count) bubbles=\(content.infoBubbles.count)")
         context.coordinator.updateContent(content)
         context.coordinator.updateInfoBubbleLayouts()
-        return mapView
+        return host
     }
 
-    func updateUIView(_ uiView: MGLMapView, context: Context) {
+    func updateUIView(_ host: MapHostView<MGLMapView>, context: Context) {
+        let uiView = host.map
         // Every evaluation of the app's `body` lands here; most calls do
         // nothing. See `MapViewStyleHost.apply`.
         context.coordinator.applyStyle(style, onDiagnostics: onStyleDiagnostics)
@@ -193,10 +195,10 @@ private struct MapplsMapViewRepresentable: UIViewRepresentable {
         context.coordinator.updateInfoBubbleLayouts()
     }
 
-    static func dismantleUIView(_ uiView: MGLMapView, coordinator: Coordinator) {
+    static func dismantleUIView(_ host: MapHostView<MGLMapView>, coordinator: Coordinator) {
         coordinator.disposeStyle()
         coordinator.unbind()
-        uiView.delegate = nil
+        host.map.delegate = nil
     }
 
     @MainActor
