@@ -6,9 +6,7 @@ import MapplsMap
 import UIKit
 
 @MainActor
-final class MapplsMarkerRenderer: MarkerOverlayRendererProtocol, MarkerDrawOrderFrameReceiver {
-    typealias ActualMarker = MGLPointFeature
-
+final class MapplsMarkerRenderer: AbstractMarkerOverlayRenderer<MGLPointFeature>, MarkerDrawOrderFrameReceiver {
     enum Prop {
         static let markerId = "marker_id"
         static let iconId = "icon_id"
@@ -24,8 +22,6 @@ final class MapplsMarkerRenderer: MarkerOverlayRendererProtocol, MarkerDrawOrder
 
     let markerLayer: MarkerLayer
     private let markerManager: MarkerManager<MGLPointFeature>
-    /// The overlay runs of each marker's animations: the latest one shows the marker.
-    private let animationRuns = MarkerAnimationRuns()
     private let defaultMarkerIcon: BitmapIcon = DefaultMarkerIcon().toBitmapIcon()
 
     private var iconNameByMarkerId: [String: String] = [:]
@@ -39,14 +35,6 @@ final class MapplsMarkerRenderer: MarkerOverlayRendererProtocol, MarkerDrawOrder
     private var postProcessPending: Bool = false
     private var postProcessTask: Task<Void, Never>?
 
-    /// When set, drop/bounce animations run on the screen-space overlay layer
-    /// (projection-independent: correct on tilted/rotated views) and the
-    /// native marker stays hidden for the duration.
-    var animationOverlay: (any MarkerAnimationOverlayHost)?
-
-    var animateStartListener: OnMarkerEventHandler?
-    var animateEndListener: OnMarkerEventHandler?
-
     init(
         mapView: MGLMapView?,
         markerManager: MarkerManager<MGLPointFeature>,
@@ -55,6 +43,7 @@ final class MapplsMarkerRenderer: MarkerOverlayRendererProtocol, MarkerDrawOrder
         self.mapView = mapView
         self.markerManager = markerManager
         self.markerLayer = markerLayer
+        super.init()
     }
 
     func onStyleLoaded(_ style: MGLStyle) {
@@ -65,7 +54,7 @@ final class MapplsMarkerRenderer: MarkerOverlayRendererProtocol, MarkerDrawOrder
         Task { await onPostProcess() }
     }
 
-    func unbind() {
+    override func unbind() {
         postProcessTask?.cancel()
         postProcessTask = nil
         postProcessPending = false
@@ -109,7 +98,7 @@ final class MapplsMarkerRenderer: MarkerOverlayRendererProtocol, MarkerDrawOrder
         if changed { await onPostProcess() }
     }
 
-    func onAdd(data: [MarkerOverlayAddParams]) async -> [MGLPointFeature?] {
+    override func onAdd(data: [MarkerOverlayAddParams]) async -> [MGLPointFeature?] {
         guard let style else { return [] }
         ensureDefaultIcon(style: style)
         MCLog.marker("MapplsMarkerRenderer.onAdd count=\(data.count)")
@@ -151,7 +140,7 @@ final class MapplsMarkerRenderer: MarkerOverlayRendererProtocol, MarkerDrawOrder
         }
     }
 
-    func onChange(data: [MarkerOverlayChangeParams<MGLPointFeature>]) async -> [MGLPointFeature?] {
+    override func onChange(data: [MarkerOverlayChangeParams<MGLPointFeature>]) async -> [MGLPointFeature?] {
         guard let style else { return [] }
         ensureDefaultIcon(style: style)
         if !data.isEmpty { MCLog.marker("MapplsMarkerRenderer.onChange count=\(data.count)") }
@@ -208,7 +197,7 @@ final class MapplsMarkerRenderer: MarkerOverlayRendererProtocol, MarkerDrawOrder
         }
     }
 
-    func onRemove(data: [MarkerEntity<MGLPointFeature>]) async {
+    override func onRemove(data: [MarkerEntity<MGLPointFeature>]) async {
         for entity in data {
             markerAnimationRunners[entity.state.id]?.stop()
             markerAnimationRunners.removeValue(forKey: entity.state.id)
@@ -217,7 +206,7 @@ final class MapplsMarkerRenderer: MarkerOverlayRendererProtocol, MarkerDrawOrder
         }
     }
 
-    func onAnimate(entity: MarkerEntity<MGLPointFeature>) async {
+    override func onAnimate(entity: MarkerEntity<MGLPointFeature>) async {
         guard markerAnimationRunners[entity.state.id] == nil else { return }
         guard let animation = entity.state.getAnimation() else { return }
 
@@ -248,37 +237,7 @@ final class MapplsMarkerRenderer: MarkerOverlayRendererProtocol, MarkerDrawOrder
         // Projection-independent, so tilt/rotation/globe views stay correct.
         // The native feature was added with isHidden=1 (pending animation);
         // reveal it at the target when the overlay finishes.
-        if let overlay = animationOverlay {
-            animateStartListener?(entity.state)
-            let icon = (entity.state.icon ?? DefaultMarkerIcon()).toBitmapIcon()
-            let id = entity.state.id
-            animationRuns.play(
-                on: overlay,
-                state: entity.state,
-                icon: icon,
-                animation: animation,
-                duration: duration,
-                hide: {
-                    var attributes = marker.attributes
-                    attributes[Prop.isHidden] = NSNumber(value: 1)
-                    marker.attributes = attributes
-                },
-                show: { [weak self] in
-                    // The feature registered now: the controller may have replaced it.
-                    guard let self, let current = self.markerManager.getEntity(id), let feature = current.marker else { return }
-                    var attributes = feature.attributes
-                    attributes[Prop.isHidden] = NSNumber(value: 0)
-                    feature.attributes = attributes
-                    feature.coordinate = CLLocationCoordinate2D(
-                        latitude: current.state.position.latitude,
-                        longitude: current.state.position.longitude
-                    )
-                    Task { await self.onPostProcess() }
-                },
-                ended: { [weak self] in self?.animateEndListener?(entity.state) }
-            )
-            return
-        }
+        if animateOnOverlay(entity: entity) { return }
 
         MCLog.marker("MapplsMarkerRenderer.onAnimate start id=\(entity.state.id) anim=\(animation) bounds=\(String(describing: mapView.bounds))")
         mapView.layoutIfNeeded()
@@ -396,7 +355,21 @@ final class MapplsMarkerRenderer: MarkerOverlayRendererProtocol, MarkerDrawOrder
         animateEndListener?(entity.state)
     }
 
-    func onPostProcess() async {
+    /// Shown again where the state now is; the source is rewritten in onPostProcess.
+    override func setMarkerVisible(_ entity: MarkerEntity<MGLPointFeature>, visible: Bool) {
+        guard let feature = entity.marker else { return }
+        var attributes = feature.attributes
+        attributes[Prop.isHidden] = NSNumber(value: visible ? 0 : 1)
+        feature.attributes = attributes
+        guard visible else { return }
+        feature.coordinate = CLLocationCoordinate2D(
+            latitude: entity.state.position.latitude,
+            longitude: entity.state.position.longitude
+        )
+        Task { await self.onPostProcess() }
+    }
+
+    override func onPostProcess() async {
         requestPostProcess()
     }
 
